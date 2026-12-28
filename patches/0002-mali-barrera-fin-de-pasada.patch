@@ -1,0 +1,151 @@
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index 5408205..f8f1b14 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -269,6 +269,10 @@ GraphicsPipeline::GraphicsPipeline(
+         num_textures += Shader::NumDescriptors(info->texture_descriptors);
+         num_image_elements += Shader::NumDescriptors(info->texture_descriptors);
+         num_image_elements += Shader::NumDescriptors(info->image_descriptors);
++        if (stage + 1 < NUM_STAGES &&
++            (!info->texture_descriptors.empty() || !info->image_descriptors.empty())) {
++            reads_images_before_raster = true;
++        }
+     }
+     fragment_has_color0_output = stage_infos[NUM_STAGES - 1].stores_frag_color[0];
+     auto func{[this, shader_notify, &render_pass_cache, &descriptor_pool, pipeline_statistics] {
+@@ -523,6 +527,9 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
+ 
+ void GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
+                                      const RenderAreaPushConstant& render_area) {
++    if (reads_images_before_raster) {
++        scheduler.PrepareVertexImageReads();
++    }
+     scheduler.RequestRenderpass(texture_cache.GetFramebuffer());
+     if (!is_built.load(std::memory_order::relaxed)) {
+         // Wait for the pipeline to be built
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
+index 1a41e50..36ca855 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
+@@ -161,6 +161,7 @@ private:
+     VideoCommon::UniformBufferSizes uniform_buffer_sizes{};
+     size_t num_image_elements{};
+     u32 num_textures{};
++    bool reads_images_before_raster{};
+     bool fragment_has_color0_output{};
+ 
+     vk::DescriptorSetLayout descriptor_set_layout;
+diff --git a/src/video_core/renderer_vulkan/vk_scheduler.cpp b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+index fdaf9ba..77f8359 100644
+--- a/src/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -4,6 +4,7 @@
+ // SPDX-FileCopyrightText: Copyright 2019 yuzu Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <cstdlib>
+ #include <memory>
+ #include <mutex>
+ #include <thread>
+@@ -13,6 +14,7 @@
+ 
+ #include "video_core/renderer_vulkan/vk_query_cache.h"
+ 
++#include "common/logging.h"
+ #include "common/settings.h"
+ #include "common/thread.h"
+ #include "video_core/gpu_logging/gpu_logging.h"
+@@ -335,7 +337,29 @@ void Scheduler::EndRenderPass()
+         query_cache->CounterEnable(VideoCommon::QueryType::ZPassPixelCount64, false);
+         query_cache->NotifySegment(false);
+ 
+-        Record([num_images = num_renderpass_images,
++        // Arm Mali runs the vertex and tiling work of a pass alongside the fragment work of the
++        // previous one, unless a barrier makes the vertex stages wait. Attachments can only be
++        // read there through image fetches, so wait only in games that do that.
++        constexpr u32 QuietPasses = 256;
++        static const bool relax_enabled = [] {
++            const char* const value = std::getenv("EDEN_BARRERAS");
++            return !(value && value[0] == '0');
++        }();
++        const bool relax = relax_enabled && device.GetDriverID() == VK_DRIVER_ID_ARM_PROPRIETARY &&
++                           passes_without_vertex_images >= QuietPasses;
++        const VkPipelineStageFlags dst_stages =
++            relax ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
++                        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
++                        VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
++                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
++                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT
++                  : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++        vertex_barrier_pending |= relax;
++        if (passes_without_vertex_images < QuietPasses) {
++            ++passes_without_vertex_images;
++        }
++
++        Record([dst_stages, num_images = num_renderpass_images,
+                        images = renderpass_images,
+                        ranges = renderpass_image_ranges](vk::CommandBuffer cmdbuf) {
+             std::array<VkImageMemoryBarrier, 9> barriers;
+@@ -375,7 +399,7 @@ void Scheduler::EndRenderPass()
+             }
+             cmdbuf.EndRenderPass();
+             cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+-                                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, dst_stages,
+                                    0, nullptr, nullptr, vk::Span(barriers.data(), num_images));
+         });
+ 
+@@ -384,6 +408,27 @@ void Scheduler::EndRenderPass()
+     }
+ 
+ 
++void Scheduler::PrepareVertexImageReads() {
++    // Keep full barriers from here on, including for the pass that may be ended below.
++    passes_without_vertex_images = 0;
++    if (!vertex_barrier_pending) {
++        return;
++    }
++    LOG_INFO(Render_Vulkan, "Barriers: a vertex stage reads images, waiting for earlier passes");
++    RequestOutsideRenderPassOperationContext();
++    Record([](vk::CommandBuffer cmdbuf) {
++        static constexpr VkMemoryBarrier barrier{
++            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++            .pNext = nullptr,
++            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
++            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++        };
++        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, barrier);
++    });
++    vertex_barrier_pending = false;
++}
++
+ void Scheduler::AcquireNewChunk() {
+     std::scoped_lock rl{reserve_mutex};
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_scheduler.h b/src/video_core/renderer_vulkan/vk_scheduler.h
+index 0709c3a..dcf3b57 100644
+--- a/src/video_core/renderer_vulkan/vk_scheduler.h
++++ b/src/video_core/renderer_vulkan/vk_scheduler.h
+@@ -63,6 +63,9 @@ public:
+     /// of a renderpass.
+     void RequestOutsideRenderPassOperationContext();
+ 
++    /// Call before a draw whose vertex, tessellation or geometry shaders read images.
++    void PrepareVertexImageReads();
++
+     /// Returns true when a render pass is currently active in the scheduler state.
+     bool IsRenderPassActive() const {
+         return state.renderpass != VK_NULL_HANDLE;
+@@ -282,6 +285,11 @@ private:
+     State state;
+ 
+     u32 num_renderpass_images = 0;
++
++    /// Render passes ended since the last draw that read images before rasterization.
++    u32 passes_without_vertex_images = 0;
++    /// A render pass ended with a barrier that left the pre-rasterization stages out.
++    bool vertex_barrier_pending = false;
+     std::array<VkImage, 9> renderpass_images{};
+     std::array<VkImageSubresourceRange, 9> renderpass_image_ranges{};
+ 

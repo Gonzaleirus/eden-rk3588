@@ -27,7 +27,7 @@ index 43fbefe..5408205 100644
          }
  
 diff --git a/src/video_core/renderer_vulkan/vk_texture_cache.cpp b/src/video_core/renderer_vulkan/vk_texture_cache.cpp
-index f099db7..9b0f8b9 100644
+index f099db7..07376ab 100644
 --- a/src/video_core/renderer_vulkan/vk_texture_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_texture_cache.cpp
 @@ -6,6 +6,7 @@
@@ -93,10 +93,18 @@ index f099db7..9b0f8b9 100644
      if (IsPixelFormatASTC(info.format) && !runtime->device.IsOptimalAstcSupported()) {
          switch (Settings::values.accelerate_astc.GetValue()) {
          case Settings::AstcDecodeMode::Gpu:
-@@ -1971,6 +1993,105 @@ void Image::DownloadMemory(const StagingBufferRef& map, std::span<const BufferIm
+@@ -1971,6 +1993,113 @@ void Image::DownloadMemory(const StagingBufferRef& map, std::span<const BufferIm
      DownloadMemory(buffers, offsets, copies);
  }
  
++bool Image::StressPromotion() {
++    static const bool enabled = [] {
++        const char* const value = std::getenv("EDEN_AFBC");
++        return value && value[0] == '2';
++    }();
++    return enabled;
++}
++
 +bool Image::PromoteStorage() {
 +    if (!storage_deferred || (UsageFlags() & VK_IMAGE_USAGE_STORAGE_BIT) != 0) {
 +        return false;
@@ -199,7 +207,7 @@ index f099db7..9b0f8b9 100644
  VkImageView Image::StorageImageView(s32 level) noexcept {
      auto& view = storage_image_views[level];
      if (!view) {
-@@ -2005,7 +2126,7 @@ bool Image::ScaleUp(bool ignore) {
+@@ -2005,7 +2134,7 @@ bool Image::ScaleUp(bool ignore) {
          scaled_info.size.width = scaled_width;
          scaled_info.size.height = scaled_height;
          scaled_image = MakeImage(runtime->device, runtime->memory_allocator, scaled_info,
@@ -209,20 +217,23 @@ index f099db7..9b0f8b9 100644
      }
      current_image = &Image::scaled_image;
 diff --git a/src/video_core/renderer_vulkan/vk_texture_cache.h b/src/video_core/renderer_vulkan/vk_texture_cache.h
-index 4bb9687..2ba4cb0 100644
+index 4bb9687..f25cdf0 100644
 --- a/src/video_core/renderer_vulkan/vk_texture_cache.h
 +++ b/src/video_core/renderer_vulkan/vk_texture_cache.h
-@@ -274,6 +274,9 @@ public:
+@@ -274,6 +274,12 @@ public:
  
      VkImageView StorageImageView(s32 level) noexcept;
  
 +    /// Recreates an image made without storage usage. Returns true when its views are invalid.
 +    bool PromoteStorage();
 +
++    /// Test mode (EDEN_AFBC=2): promote every image that gets bound, to exercise PromoteStorage.
++    static bool StressPromotion();
++
      bool IsRescaled() const noexcept;
  
      bool ScaleUp(bool ignore = false);
-@@ -306,6 +309,10 @@ private:
+@@ -306,6 +312,10 @@ private:
      vk::Image Image::*current_image{};
  
      std::vector<vk::ImageView> storage_image_views;
@@ -234,12 +245,22 @@ index 4bb9687..2ba4cb0 100644
      bool initialized = false;
  
 diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/texture_cache/texture_cache.h
-index 5a1c680..858322b 100644
+index 5a1c680..2fa1929 100644
 --- a/src/video_core/texture_cache/texture_cache.h
 +++ b/src/video_core/texture_cache/texture_cache.h
-@@ -570,11 +570,19 @@ void TextureCache<P>::FillImageViews(DescriptorTable<TICEntry>& table,
+@@ -569,12 +569,29 @@ void TextureCache<P>::FillImageViews(DescriptorTable<TICEntry>& table,
+         }
          for (ImageViewInOut& view : views) {
              view.id = VisitImageView(table, cached_image_view_ids, view.index);
++            if constexpr (requires(Image& i) { i.PromoteStorage(); }) {
++                if (Image::StressPromotion() && view.id != NULL_IMAGE_VIEW_ID) {
++                    auto& image = slot_images[slot_image_views[view.id].image_id];
++                    if (image.PromoteStorage()) {
++                        InvalidateScale(image);
++                        continue;
++                    }
++                }
++            }
              if constexpr (has_blacklists) {
 -                if (view.blacklist && view.id != NULL_IMAGE_VIEW_ID) {
 +                if ((view.blacklist || view.storage) && view.id != NULL_IMAGE_VIEW_ID) {
@@ -260,7 +281,7 @@ index 5a1c680..858322b 100644
                  }
              }
          }
-@@ -1759,6 +1767,15 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
+@@ -1759,6 +1776,15 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
              const u32 down_shift = can_rescale ? resolution.down_shift : 0;
              auto copies = MakeShrinkImageCopies(new_info, overlap.info, base, up_scale, down_shift);
              if (overlap.info.num_samples != new_image.info.num_samples) {
