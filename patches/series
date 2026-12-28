@@ -1,2 +1,3 @@
 # Un nombre de archivo .patch por linea, en orden de aplicacion.
 # Vacio hasta validar el binario sin parches.
+0001-mali-afbc-storage-diferido.patch

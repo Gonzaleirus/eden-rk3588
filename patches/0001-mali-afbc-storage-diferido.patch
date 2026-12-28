@@ -1,0 +1,290 @@
+diff --git a/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp b/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
+index 490dd7a..c030d32 100644
+--- a/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
+@@ -179,6 +179,9 @@ void ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
+     }
+     for (const auto& desc : info.image_descriptors) {
+         add_image(desc, desc.is_written);
++        for (u32 index = 0; index < desc.count; ++index) {
++            views[views.size() - 1 - index].storage = true;
++        }
+     }
+     texture_cache.FillComputeImageViews(std::span(views.data(), views.size()));
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index 43fbefe..5408205 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -391,6 +391,9 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
+         if constexpr (Spec::has_images) {
+             for (const auto& desc : info.image_descriptors) {
+                 add_image(desc, desc.is_written);
++                for (u32 index = 0; index < desc.count; ++index) {
++                    views[views.size() - 1 - index].storage = true;
++                }
+             }
+         }
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_texture_cache.cpp b/src/video_core/renderer_vulkan/vk_texture_cache.cpp
+index f099db7..9b0f8b9 100644
+--- a/src/video_core/renderer_vulkan/vk_texture_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_texture_cache.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cstdlib>
+ #include <span>
+ #include <memory>
+ #include <vector>
+@@ -13,6 +14,7 @@
+ #include <bit>
+ #include <numeric>
+ #include "common/bit_util.h"
++#include "common/logging.h"
+ #include "common/settings.h"
+ 
+ #include "video_core/renderer_vulkan/vk_texture_cache.h"
+@@ -163,8 +165,19 @@ constexpr VkBorderColor ConvertBorderColor(const std::array<float, 4>& color) {
+     };
+ }
+ 
++// Arm Mali drivers give up framebuffer compression (AFBC) on images created with STORAGE usage.
++// Color targets are created without it and recreated only if a shader binds them as storage.
++[[nodiscard]] bool ShouldDeferStorage(const Device& device) {
++    static const bool disabled = [] {
++        const char* const value = std::getenv("EDEN_AFBC");
++        return value && value[0] == '0';
++    }();
++    return !disabled && device.GetDriverID() == VK_DRIVER_ID_ARM_PROPRIETARY;
++}
++
+ [[nodiscard]] vk::Image MakeImage(const Device& device, const MemoryAllocator& allocator,
+-                                  const ImageInfo& info, std::span<const VkFormat> view_formats) {
++                                  const ImageInfo& info, std::span<const VkFormat> view_formats,
++                                  bool defer_storage = false) {
+     if (info.type == ImageType::Buffer) {
+         return vk::Image{};
+     }
+@@ -192,6 +205,10 @@ constexpr VkBorderColor ConvertBorderColor(const std::array<float, 4>& color) {
+             image_ci.pNext = &image_format_list;
+         }
+     }
++    if (defer_storage && image_ci.samples == VK_SAMPLE_COUNT_1_BIT &&
++        (image_ci.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0) {
++        image_ci.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
++    }
+     return allocator.CreateImage(image_ci);
+ }
+ 
+@@ -1590,8 +1607,13 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
+              VAddr cpu_addr_)
+     : VideoCommon::ImageBase(info_, gpu_addr_, cpu_addr_), scheduler{&runtime_.scheduler},
+       runtime{&runtime_}, original_image(MakeImage(runtime_.device, runtime_.memory_allocator, info,
+-                                                   runtime->ViewFormats(info.format))),
++                                                   runtime->ViewFormats(info.format),
++                                                   ShouldDeferStorage(runtime_.device))),
+       aspect_mask(ImageAspectMask(info.format)) {
++    storage_deferred = info.type != ImageType::Buffer && ShouldDeferStorage(runtime->device) &&
++                       info.num_samples == 1 &&
++                       (original_image.UsageFlags() & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
++                       (original_image.UsageFlags() & VK_IMAGE_USAGE_STORAGE_BIT) == 0;
+     if (IsPixelFormatASTC(info.format) && !runtime->device.IsOptimalAstcSupported()) {
+         switch (Settings::values.accelerate_astc.GetValue()) {
+         case Settings::AstcDecodeMode::Gpu:
+@@ -1971,6 +1993,105 @@ void Image::DownloadMemory(const StagingBufferRef& map, std::span<const BufferIm
+     DownloadMemory(buffers, offsets, copies);
+ }
+ 
++bool Image::PromoteStorage() {
++    if (!storage_deferred || (UsageFlags() & VK_IMAGE_USAGE_STORAGE_BIT) != 0) {
++        return false;
++    }
++    storage_deferred = false;
++    LOG_INFO(Render_Vulkan, "AFBC: image {}x{} format {} needs storage usage, recreating",
++             info.size.width, info.size.height, static_cast<u32>(info.format));
++
++    const auto replace = [this](vk::Image& image, const ImageInfo& image_info) {
++        vk::Image promoted = MakeImage(runtime->device, runtime->memory_allocator, image_info,
++                                       runtime->ViewFormats(image_info.format));
++        const VkImage src = *image;
++        const VkImage dst = *promoted;
++        const VkImageAspectFlags aspect = ImageAspectMask(image_info.format);
++        const bool is_3d = image_info.type == ImageType::e3D;
++        const u32 layers = is_3d ? 1U : static_cast<u32>(image_info.resources.layers);
++        boost::container::small_vector<VkImageCopy, 16> copies;
++        for (u32 level = 0; level < static_cast<u32>(image_info.resources.levels); ++level) {
++            const VkImageSubresourceLayers subresource{aspect, level, 0, layers};
++            copies.push_back(VkImageCopy{
++                .srcSubresource = subresource,
++                .srcOffset = {},
++                .dstSubresource = subresource,
++                .dstOffset = {},
++                .extent{
++                    .width = std::max(image_info.size.width >> level, 1U),
++                    .height = std::max(image_info.size.height >> level, 1U),
++                    .depth = is_3d ? std::max(image_info.size.depth >> level, 1U) : 1U,
++                },
++            });
++        }
++        const bool has_contents = initialized;
++        scheduler->RequestOutsideRenderPassOperationContext();
++        scheduler->Record([src, dst, aspect, has_contents, copies](vk::CommandBuffer cmdbuf) {
++            const auto barrier = [aspect](VkImage handle, VkAccessFlags src_access,
++                                          VkAccessFlags dst_access, VkImageLayout old_layout) {
++                return VkImageMemoryBarrier{
++                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++                    .pNext = nullptr,
++                    .srcAccessMask = src_access,
++                    .dstAccessMask = dst_access,
++                    .oldLayout = old_layout,
++                    .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                    .image = handle,
++                    .subresourceRange{aspect, 0, VK_REMAINING_MIP_LEVELS, 0,
++                                      VK_REMAINING_ARRAY_LAYERS},
++                };
++            };
++            const std::array pre{
++                barrier(src, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
++                        has_contents ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED),
++                barrier(dst, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED),
++            };
++            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, {}, {}, pre);
++            if (has_contents) {
++                cmdbuf.CopyImage(src, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_GENERAL,
++                                 copies);
++            }
++            cmdbuf.PipelineBarrier(
++                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
++                barrier(dst, VK_ACCESS_TRANSFER_WRITE_BIT,
++                        VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++                        VK_IMAGE_LAYOUT_GENERAL));
++        });
++        // The old image may still be in use by the GPU: keep it until this Image is destroyed.
++        retired_images.push_back(std::move(image));
++        image = std::move(promoted);
++    };
++
++    replace(original_image, info);
++    if (scaled_image) {
++        auto scaled_info = info;
++        scaled_info.size.width = runtime->resolution.ScaleUp(info.size.width);
++        if (info.type == ImageType::e2D) {
++            scaled_info.size.height = runtime->resolution.ScaleUp(info.size.height);
++        }
++        replace(scaled_image, scaled_info);
++    }
++    // Views and framebuffers of the scaling helpers point to the old images.
++    if (scale_view) {
++        retired_views.push_back(std::move(scale_view));
++    }
++    if (normal_view) {
++        retired_views.push_back(std::move(normal_view));
++    }
++    if (scale_framebuffer) {
++        retired_framebuffers.push_back(std::move(*scale_framebuffer));
++        scale_framebuffer.reset();
++    }
++    if (normal_framebuffer) {
++        retired_framebuffers.push_back(std::move(*normal_framebuffer));
++        normal_framebuffer.reset();
++    }
++    return true;
++}
++
+ VkImageView Image::StorageImageView(s32 level) noexcept {
+     auto& view = storage_image_views[level];
+     if (!view) {
+@@ -2005,7 +2126,7 @@ bool Image::ScaleUp(bool ignore) {
+         scaled_info.size.width = scaled_width;
+         scaled_info.size.height = scaled_height;
+         scaled_image = MakeImage(runtime->device, runtime->memory_allocator, scaled_info,
+-                                 runtime->ViewFormats(info.format));
++                                 runtime->ViewFormats(info.format), storage_deferred);
+         ignore = false;
+     }
+     current_image = &Image::scaled_image;
+diff --git a/src/video_core/renderer_vulkan/vk_texture_cache.h b/src/video_core/renderer_vulkan/vk_texture_cache.h
+index 4bb9687..2ba4cb0 100644
+--- a/src/video_core/renderer_vulkan/vk_texture_cache.h
++++ b/src/video_core/renderer_vulkan/vk_texture_cache.h
+@@ -274,6 +274,9 @@ public:
+ 
+     VkImageView StorageImageView(s32 level) noexcept;
+ 
++    /// Recreates an image made without storage usage. Returns true when its views are invalid.
++    bool PromoteStorage();
++
+     bool IsRescaled() const noexcept;
+ 
+     bool ScaleUp(bool ignore = false);
+@@ -306,6 +309,10 @@ private:
+     vk::Image Image::*current_image{};
+ 
+     std::vector<vk::ImageView> storage_image_views;
++    std::vector<vk::Image> retired_images;
++    std::vector<std::unique_ptr<ImageView>> retired_views;
++    std::vector<Framebuffer> retired_framebuffers;
++    bool storage_deferred = false;
+     VkImageAspectFlags aspect_mask = 0;
+     bool initialized = false;
+ 
+diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/texture_cache/texture_cache.h
+index 5a1c680..858322b 100644
+--- a/src/video_core/texture_cache/texture_cache.h
++++ b/src/video_core/texture_cache/texture_cache.h
+@@ -570,11 +570,19 @@ void TextureCache<P>::FillImageViews(DescriptorTable<TICEntry>& table,
+         for (ImageViewInOut& view : views) {
+             view.id = VisitImageView(table, cached_image_view_ids, view.index);
+             if constexpr (has_blacklists) {
+-                if (view.blacklist && view.id != NULL_IMAGE_VIEW_ID) {
++                if ((view.blacklist || view.storage) && view.id != NULL_IMAGE_VIEW_ID) {
+                     const ImageViewBase& image_view{slot_image_views[view.id]};
+                     auto& image = slot_images[image_view.image_id];
+-                    has_blacklisted |= ScaleDown(image);
+-                    image.scale_rating = 0;
++                    if (view.blacklist) {
++                        has_blacklisted |= ScaleDown(image);
++                        image.scale_rating = 0;
++                    }
++                    if constexpr (requires(Image& i) { i.PromoteStorage(); }) {
++                        if (view.storage && image.PromoteStorage()) {
++                            // Sets has_deleted_images, so the views are visited again.
++                            InvalidateScale(image);
++                        }
++                    }
+                 }
+             }
+         }
+@@ -1759,6 +1767,15 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
+             const u32 down_shift = can_rescale ? resolution.down_shift : 0;
+             auto copies = MakeShrinkImageCopies(new_info, overlap.info, base, up_scale, down_shift);
+             if (overlap.info.num_samples != new_image.info.num_samples) {
++                if constexpr (requires(Image& i) { i.PromoteStorage(); }) {
++                    // The MSAA copy shader accesses both images as storage images.
++                    if (new_image.PromoteStorage()) {
++                        InvalidateScale(new_image);
++                    }
++                    if (overlap.PromoteStorage()) {
++                        InvalidateScale(overlap);
++                    }
++                }
+                 runtime.CopyImageMSAA(new_image, overlap, FixSmallVectorADL(copies));
+             } else {
+                 runtime.CopyImage(new_image, overlap, FixSmallVectorADL(copies));
+diff --git a/src/video_core/texture_cache/texture_cache_base.h b/src/video_core/texture_cache/texture_cache_base.h
+index 47f52c5..e5d6816 100644
+--- a/src/video_core/texture_cache/texture_cache_base.h
++++ b/src/video_core/texture_cache/texture_cache_base.h
+@@ -57,6 +57,7 @@ struct ImageViewInOut {
+     u32 index{};
+     bool blacklist{};
+     ImageViewId id{};
++    bool storage{}; ///< Bound as a storage image
+ };
+ 
+ struct AsyncDecodeContext {
