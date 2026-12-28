@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: AFBC Vulkan 0004 y 0005
+on: { workflow_dispatch: {} }
+permissions: { contents: read }
+jobs:
+  eden:
+    runs-on: ubuntu-24.04-arm
+    container: debian:trixie
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        parche: ['0004-vulkan-rescaling', '0005-vulkan-single-viewport']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/ccache
+          key: ccache-lto-${{ hashFiles('version.conf') }}-${{ github.run_id }}-${{ matrix.parche }}
+          restore-keys: ccache-lto-${{ hashFiles('version.conf') }}-
+      - name: Comprobar AFBC y activar un solo experimento
+        shell: bash
+        env:
+          PATCH: ${{ matrix.parche }}.patch
+        run: |
+          set -eu
+          test "$(grep -vE '^[[:space:]]*(#|$)' patches/series)" = 0001-mali-afbc-storage-diferido.patch
+          test -f "patches/$PATCH"
+          printf '\n%s\n' "$PATCH" >> patches/series
+          sha256sum patches/0001-*.patch "patches/$PATCH" version.conf
+      - run: bash scripts/compilar.sh lto
+      - name: Identificar paquete
+        shell: bash
+        run: |
+          set -eu
+          set -- salida/*.tar.gz
+          test "$#" = 1
+          mv "$1" "salida/eden-afbc-${{ matrix.parche }}-lto.tar.gz"
+          cd salida
+          sha256sum *.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eden-afbc-${{ matrix.parche }}-lto
+          path: salida/
+          if-no-files-found: error
+          retention-days: 30
