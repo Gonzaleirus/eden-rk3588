@@ -15,8 +15,8 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: /tmp/ccache
-          key: ccache-${{ matrix.variante }}-${{ hashFiles('version.env') }}-${{ github.run_id }}
-          restore-keys: ccache-${{ matrix.variante }}-${{ hashFiles('version.env') }}-
+          key: ccache-${{ matrix.variante }}-${{ hashFiles('version.conf') }}-${{ github.run_id }}
+          restore-keys: ccache-${{ matrix.variante }}-${{ hashFiles('version.conf') }}-
       - run: bash scripts/compilar.sh ${{ matrix.variante }}
       - uses: actions/upload-artifact@v4
         with:
