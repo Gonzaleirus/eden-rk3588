@@ -3,7 +3,7 @@
 # compilar.sh VARIANTE(base|lto)  -- corre dentro de un contenedor debian:trixie ARM64
 set -euo pipefail
 R=$(cd "$(dirname "$0")/.." && pwd); V=${1:-base}
-set -a; . "$R/version.env"; set +a
+set -a; . "$R/version.conf"; set +a
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y build-essential cmake ninja-build ccache git curl ca-certificates gnupg pkg-config python3 \
@@ -57,5 +57,5 @@ export LD_LIBRARY_PATH="$D/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" QT_PLUGIN_P
 exec "$D/bin/eden" "$@"
 FIN
 chmod +x $P/AppRun
-{ cat "$R/version.env"; echo "variante=$V"; clang-$LLVM_VER --version | head -1; echo "PGO_SHA256_usado=$SUMA"; dpkg -l | awk '/^ii/{print $2"="$3}' | grep -E '^(libqt6core|libsdl2|libavcodec|cmake)'; } > $P/RECETA.txt
+{ cat "$R/version.conf"; echo "variante=$V"; clang-$LLVM_VER --version | head -1; echo "PGO_SHA256_usado=$SUMA"; dpkg -l | awk '/^ii/{print $2"="$3}' | grep -E '^(libqt6core|libsdl2|libavcodec|cmake)'; } > $P/RECETA.txt
 mkdir -p "$R/salida"; tar -C /tmp/paquete -czf "$R/salida/eden-propio-$EDEN_REF-$V.tar.gz" eden-propio
