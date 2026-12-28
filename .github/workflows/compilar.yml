@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: compilar-eden
+on: { workflow_dispatch: {} }
+permissions: { contents: read }
+jobs:
+  eden:
+    runs-on: ubuntu-24.04-arm
+    container: debian:trixie
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix: { variante: [base, lto] }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/ccache
+          key: ccache-${{ matrix.variante }}-${{ hashFiles('version.env') }}-${{ github.run_id }}
+          restore-keys: ccache-${{ matrix.variante }}-${{ hashFiles('version.env') }}-
+      - run: bash scripts/compilar.sh ${{ matrix.variante }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eden-propio-${{ matrix.variante }}
+          path: salida/*.tar.gz
+          retention-days: 30
